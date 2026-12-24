@@ -28,6 +28,7 @@ pub fn run() {
             backend::add_device_ip,
             backend::open_received_dir,
             backend::copy_file_to,
+            backend::copy_files_to_dir,
             backend::open_file,
             backend::read_image_preview,
             backend::open_link,

@@ -310,6 +310,54 @@ body.android .toolbar { padding-top: calc(10px + max(var(--safe-top), 28px)); }
 }
 .f-card:hover .f-save-as { opacity: 1; }
 .f-save-as:hover { color: var(--accent); border-color: var(--accent-ring); }
+.f-save-as:disabled { opacity: .6; cursor: wait; }
+
+.f-batch-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 4px 8px 8px; margin-bottom: 4px;
+  border-bottom: 1px solid var(--line);
+}
+.f-batch-meta {
+  font-size: 12px; font-weight: 600; color: var(--text-2);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.f-save-all {
+  border: 1px solid var(--accent-ring); background: var(--accent-soft);
+  color: var(--accent); font-size: 12px; font-weight: 600; cursor: pointer;
+  padding: 4px 10px; border-radius: 8px; flex-shrink: 0;
+  transition: background .15s, color .15s, border-color .15s;
+}
+.f-save-all:hover { background: var(--accent); color: #fff; border-color: transparent; }
+.f-save-all:disabled { opacity: .6; cursor: wait; }
+
+.msg.msg-highlight .bubble {
+  animation: msg-flash 1.6s ease-out;
+}
+@keyframes msg-flash {
+  0% { box-shadow: 0 0 0 3px var(--accent-ring), var(--shadow-2); }
+  70% { box-shadow: 0 0 0 3px var(--accent-soft), var(--shadow-1); }
+  100% { box-shadow: var(--shadow-1); }
+}
+
+.jump-latest {
+  position: fixed; right: 20px; bottom: calc(92px + var(--safe-bottom)); z-index: 35;
+  display: inline-flex; align-items: center; gap: 6px;
+  height: 34px; padding: 0 14px;
+  border: 1px solid var(--line-strong); border-radius: 999px;
+  background: var(--surface-glass); color: var(--text);
+  backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
+  font-size: 12.5px; font-weight: 600; cursor: pointer;
+  box-shadow: var(--shadow-2);
+  transition: transform .15s, border-color .15s, background .15s;
+}
+.jump-latest:hover { border-color: var(--accent-ring); color: var(--accent); transform: translateY(-1px); }
+.jump-latest.has-new {
+  background: var(--accent-grad); color: #fff; border-color: transparent;
+  box-shadow: 0 6px 18px rgba(99, 102, 241, .35);
+}
+.jump-latest.has-new:hover { color: #fff; }
+body.android .jump-latest { bottom: calc(104px + max(var(--safe-bottom), 16px)); right: 14px; }
+body.compact .jump-latest { display: none !important; }
 
 .f-card.has-thumb { flex-direction: column; align-items: stretch; gap: 8px; padding: 4px; }
 .f-card.has-thumb .f-info { padding: 0 6px 4px; }

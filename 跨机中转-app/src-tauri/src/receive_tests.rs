@@ -77,3 +77,71 @@ fn status_error_preserves_windows_paths_without_debug_escaping() {
     });
     assert_eq!(reqwest_error_detail(&err), reason);
 }
+
+#[test]
+fn batch_copy_preserves_subfolders_deduplicates_and_reports_missing() {
+    let base = std::env::temp_dir().join(format!("kzjz-batch-copy-{}", uuid::Uuid::new_v4()));
+    let src_dir = base.join("src");
+    let dst_dir = base.join("dst");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&dst_dir).unwrap();
+
+    let f1 = src_dir.join("a.txt");
+    let f2 = src_dir.join("b.txt");
+    let f3 = src_dir.join("c.txt");
+    std::fs::write(&f1, b"first").unwrap();
+    std::fs::write(&f2, b"second").unwrap();
+    std::fs::write(&f3, b"nested").unwrap();
+    // Pre-existing file at destination to verify deduplication without overwriting.
+    std::fs::write(dst_dir.join("a.txt"), b"existing").unwrap();
+
+    let res = copy_files_to_dir_sync(
+        vec![
+            CopyFileItem {
+                src: f1.display().to_string(),
+                rel_name: Some("a.txt".into()),
+            },
+            CopyFileItem {
+                src: f2.display().to_string(),
+                rel_name: Some("../escape/b.txt".into()),
+            },
+            CopyFileItem {
+                src: f3.display().to_string(),
+                rel_name: Some("资料/子目录/c.txt".into()),
+            },
+            CopyFileItem {
+                src: src_dir.join("missing.txt").display().to_string(),
+                rel_name: Some("missing.txt".into()),
+            },
+        ],
+        &dst_dir,
+    )
+    .unwrap();
+
+    assert_eq!(res.copied, 3);
+    assert_eq!(res.skipped, 0);
+    assert_eq!(res.failed.len(), 1);
+    assert!(res.failed[0].contains("missing.txt"));
+    assert_eq!(std::fs::read(dst_dir.join("a.txt")).unwrap(), b"existing");
+    assert_eq!(std::fs::read(dst_dir.join("a (1).txt")).unwrap(), b"first");
+    assert_eq!(std::fs::read(dst_dir.join("escape").join("b.txt")).unwrap(), b"second");
+    assert_eq!(
+        std::fs::read(dst_dir.join("资料").join("子目录").join("c.txt")).unwrap(),
+        b"nested"
+    );
+
+    // Copying onto the same directory skips self-copy instead of duplicating.
+    let same = copy_files_to_dir_sync(
+        vec![CopyFileItem {
+            src: f1.display().to_string(),
+            rel_name: Some("a.txt".into()),
+        }],
+        &src_dir,
+    )
+    .unwrap();
+    assert_eq!(same.copied, 0);
+    assert_eq!(same.skipped, 1);
+    assert!(same.failed.is_empty());
+
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -28,7 +28,7 @@ const mock = () => {
   msgs[20] = { ...msgs[20], kind: "files", files: [{ name: "旧图.png", fileType: "image/png", savedPath: "/test/old.png", size: 100 }] };
   msgs[30] = { ...msgs[30], kind: "files", files: Array.from({ length: 9 }, (_, i) => ({ name: `资料/${i}.txt`, fileType: "text/plain", savedPath: `/test/${i}.txt`, size: 100 })) };
   window.mock = {
-    device, previewCalls: 0, commands: [], updateError: null, updateGate: null,
+    device, previewCalls: 0, commands: [], updateError: null, updateGate: null, openDirResult: "/test/export",
     emit: (name, payload) => events.get(name)?.({ payload }),
     flushPreviews: () => previews.splice(0).forEach((resolve) => resolve("data:image/svg+xml," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="280" height="220"><rect width="280" height="220" fill="cornflowerblue"/></svg>'))),
   };
@@ -41,6 +41,9 @@ const mock = () => {
         window.mock.previewCalls++;
         return new Promise((resolve) => previews.push(resolve));
       }
+      if (command === "copy_files_to_dir") {
+        return { copied: (args.items || []).length, skipped: 0, failed: [], destDir: args.destDir };
+      }
       if (command === "check_update") {
         if (window.mock.updateGate) await window.mock.updateGate;
         if (window.mock.updateError) throw window.mock.updateError;
@@ -49,7 +52,12 @@ const mock = () => {
       return null;
     } },
     event: { listen: async (name, callback) => { events.set(name, callback); return () => events.delete(name); } },
-    dialog: {}, window: {}, app: { getVersion: async () => "test" },
+    dialog: {
+      open: async (opts) => {
+        window.mock.commands.push({ command: "dialog:open", args: opts });
+        return window.mock.openDirResult;
+      },
+    }, window: {}, app: { getVersion: async () => "test" },
   };
 };
 let html = await (await fetch("../ui/index.html")).text();
@@ -200,6 +208,99 @@ await test("检查失败可再次重试,不会停在正在检查", async () => {
   w.mock.updateError = null;
   await w.checkUpdate(true);
   assert(d.getElementById("set-update-status").textContent === "已是最新版本", "失败后无法重试");
+});
+await test("翻看历史时手机发来新文件自动定位到新文件位置", async () => {
+  w.setView("all");
+  await settleAnimations();
+  stage.scrollTop = 400;
+  await tick();
+  assert(bottomGap() > 500, "未能滚动到历史位置");
+  emit("receive-done", {
+    sessionId: "phone-new-1", reason: "finished", receivedFiles: 1, failedFiles: 0,
+    files: [{ id: "p1", name: "手机刚发.pdf", fileType: "application/pdf", savedPath: "/test/phone.pdf", size: 2048 }],
+  });
+  await tick();
+  const lastMsg = d.querySelector("#msg-list .msg:last-child");
+  const sRect = stage.getBoundingClientRect();
+  const mRect = lastMsg.getBoundingClientRect();
+  assert(lastMsg.textContent.includes("手机刚发.pdf"), "未找到新文件气泡");
+  assert(mRect.top >= sRect.top - 2 && mRect.bottom <= sRect.bottom + 2, `新文件不在可视区域内: msg=[${mRect.top},${mRect.bottom}], stage=[${sRect.top},${sRect.bottom}]`);
+});
+await test("批量接收大量文件超过一屏时自动顶对齐气泡并支持一键全部另存为", async () => {
+  w.setView("all");
+  await settleAnimations();
+  stage.scrollTop = 200;
+  await tick();
+  const batchFiles = Array.from({ length: 16 }, (_, i) => ({
+    id: `bf-${i}`, name: `批量报告_${i + 1}.pdf`, fileType: "application/pdf",
+    savedPath: `/test/batch_${i + 1}.pdf`, size: 1024 * (i + 1),
+  }));
+  emit("receive-done", {
+    sessionId: "phone-batch-1", reason: "finished", receivedFiles: batchFiles.length, failedFiles: 0,
+    files: batchFiles,
+  });
+  await tick();
+  const lastMsg = d.querySelector("#msg-list .msg:last-child");
+  const saveAllBtn = lastMsg.querySelector(".f-save-all");
+  assert(saveAllBtn, "批量文件气泡未渲染「全部另存为」按钮");
+  const sRect = stage.getBoundingClientRect();
+  const bRect = saveAllBtn.getBoundingClientRect();
+  assert(bRect.top >= sRect.top && bRect.bottom <= sRect.bottom, `「全部另存为」按钮不在首屏视野内: btn=[${bRect.top},${bRect.bottom}], stage=[${sRect.top},${sRect.bottom}]`);
+
+  // 点击「全部另存为」验证一次性调用 copy_files_to_dir
+  const before = w.mock.commands.length;
+  saveAllBtn.click();
+  await tick();
+  const newCalls = w.mock.commands.slice(before);
+  const openCall = newCalls.find((c) => c.command === "dialog:open");
+  const copyCall = newCalls.find((c) => c.command === "copy_files_to_dir");
+  assert(openCall && openCall.args.directory === true, "未弹出目录选择框");
+  assert(copyCall && copyCall.args.destDir === "/test/export", "未调用 copy_files_to_dir");
+  assert(copyCall.args.items.length === 16, `预期保存 16 个文件,实际 ${copyCall.args.items.length}`);
+  assert(copyCall.args.items[0].src === "/test/batch_1.pdf" && copyCall.args.items[0].relName === "批量报告_1.pdf", "文件参数不匹配");
+});
+await test("新图片异步加载期间夹杂设备刷新仍保持定位在新文件", async () => {
+  w.setView("all");
+  await settleAnimations();
+  stage.scrollTop = 300;
+  await tick();
+  emit("receive-done", {
+    sessionId: "phone-img-batch", reason: "finished", receivedFiles: 2, failedFiles: 0,
+    files: [
+      { id: "im1", name: "图1.png", fileType: "image/png", savedPath: "/test/im1.png", size: 512 },
+      { id: "im2", name: "图2.png", fileType: "image/png", savedPath: "/test/im2.png", size: 512 },
+    ],
+  });
+  await tick();
+  w.mock.flushPreviews();
+  w.mock.emit("devices-changed", [w.mock.device]);
+  await Promise.all([...d.images].map((img) => img.decode().catch(() => {})));
+  await tick();
+  const lastMsg = d.querySelector("#msg-list .msg:last-child");
+  const sRect = stage.getBoundingClientRect();
+  const mRect = lastMsg.getBoundingClientRect();
+  assert(mRect.top >= sRect.top - 12 && mRect.top < sRect.bottom, `图片撑高后新文件滚出视野: msgTop=${mRect.top}, stage=[${sRect.top},${sRect.bottom}]`);
+});
+await test("在其他设备视图收到新文件时提示胶囊可一键跳转定位", async () => {
+  emit("message-received", { fingerprint: "other-pc", alias: "办公电脑", text: "其他设备的历史消息" });
+  w.setView("device");
+  w.selectDevice("other-pc");
+  await tick();
+  emit("receive-done", {
+    sessionId: "other-device-recv", reason: "finished", receivedFiles: 2, failedFiles: 0,
+    files: [
+      { id: "od1", name: "跨视图1.txt", fileType: "text/plain", savedPath: "/test/od1.txt", size: 100 },
+      { id: "od2", name: "跨视图2.txt", fileType: "text/plain", savedPath: "/test/od2.txt", size: 100 },
+    ],
+  });
+  await tick();
+  const jump = d.getElementById("jump-latest");
+  assert(!jump.classList.contains("hidden") && jump.classList.contains("has-new"), "未弹出新文件跳转胶囊");
+  jump.click();
+  await tick();
+  const lastMsg = d.querySelector("#msg-list .msg:last-child");
+  assert(lastMsg.textContent.includes("跨视图1.txt"), "点击胶囊未切换到包含新文件的全部视图");
+  assert(bottomGap() < 2, `点击胶囊后未定位到新文件,bottomGap=${bottomGap()}`);
 });
 window.testResults.done = true;
 </script>

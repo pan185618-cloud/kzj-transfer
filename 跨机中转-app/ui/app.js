@@ -412,12 +412,22 @@ function bubbleForFolder(g, dir) {
   const info = el("div", "f-info");
   info.append(el("div", "f-name", g.name), el("div", "f-sub", `文件夹 · ${g.files.length} 个文件 · ${fmtBytes(g.size)}`));
   head.append(icon, info);
+  const savable = (g.files || []).filter((f) => f.savedPath || f.saved_path);
   if (g.dirPath) {
     head.classList.add("openable");
     head.title = g.dirPath;
     makeDraggable(head, () => ({ paths: [g.dirPath], icon: dragIcon(null, "DIR", KIND_HEX["c-amber"]) }));
     head.onclick = () =>
       invoke("open_file", { path: g.dirPath }).catch((e) => logLine("error", `打开失败: ${e}`));
+  }
+  if (!IS_ANDROID && savable.length) {
+    const saveBtn = el("button", "f-save-as", "另存为");
+    saveBtn.title = "将整个文件夹保存到其他位置";
+    saveBtn.onclick = (e) => {
+      e.stopPropagation();
+      saveFilesToDir(savable, saveBtn);
+    };
+    head.appendChild(saveBtn);
   }
   wrap.appendChild(head);
 
@@ -556,6 +566,51 @@ function saveAs(f, path) {
   };
 }
 
+async function saveFilesToDir(files, btn = null) {
+  const items = (files || [])
+    .map((f) => ({ src: f.savedPath || f.saved_path, relName: f.name || "" }))
+    .filter((x) => x.src);
+  if (!items.length) {
+    toast("没有可保存的本地文件", "err");
+    return;
+  }
+  const prevText = btn ? btn.textContent : "";
+  try {
+    const selected = await open({ directory: true, multiple: false, title: "选择保存位置" });
+    const destDir = Array.isArray(selected) ? selected[0] : selected;
+    if (!destDir) return;
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "保存中…";
+    }
+    const res = await invoke("copy_files_to_dir", { items, destDir });
+    const failed = res?.failed || [];
+    const copied = res?.copied || 0;
+    const skipped = res?.skipped || 0;
+    const target = res?.destDir || destDir;
+    if (failed.length === 0) {
+      if (copied > 0 && skipped > 0) {
+        toast(`已保存 ${copied} 个文件到 ${target}（${skipped} 个已在目标目录）`);
+      } else if (copied > 0) {
+        toast(`已保存 ${copied} 个文件到 ${target}`);
+      } else if (skipped > 0) {
+        toast("所选文件已在目标目录中");
+      }
+    } else if (copied > 0) {
+      toast(`已保存 ${copied} 个文件，${failed.length} 个失败: ${failed[0]}`, "err");
+    } else {
+      logLine("error", `批量另存为失败: ${failed[0] || "未知错误"}`);
+    }
+  } catch (err) {
+    logLine("error", `批量另存为失败: ${err}`);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = prevText;
+    }
+  }
+}
+
 function bubbleForFile(f, dir, compact = false) {
   const card = el("div", "f-card");
   const info = el("div", "f-info");
@@ -615,7 +670,7 @@ function cachedMsgNode(m) {
   const key = messageKey(m);
   visibleMessageKeys.add(key);
   // 进度更新只改状态区,保留已加载的图片和已展开的文件夹。
-  const content = JSON.stringify([m.dir, m.kind, m.text, m.files, metaText(m)]);
+  const content = JSON.stringify([m.dir, m.kind, m.text, m.files, metaText(m), m.state === "sending"]);
   let cached = messageNodes.get(key);
   if (!cached || cached.content !== content) {
     cached = { content, node: msgNode(m) };
@@ -635,14 +690,38 @@ function msgNode(m) {
 
   if (m.kind === "text") {
     bubble.appendChild(linkify(m.text));
-  } else if (isFolderMsg(m)) {
-    for (const g of groupByFolder(m.files)) {
-      bubble.appendChild(g.name === null ? bubbleForFile(g.files[0], m.dir) : bubbleForFolder(g, m.dir));
-    }
   } else if ((m.files || []).length === 0) {
     bubble.appendChild(el("div", "f-pending", m.dir === "in" ? "正在接收…" : "正在准备…"));
   } else {
-    for (const f of m.files) bubble.appendChild(bubbleForFile(f, m.dir));
+    const files = m.files || [];
+    const savable = files.filter((f) => f.savedPath || f.saved_path);
+    if (files.length > 1 || isFolderMsg(m)) {
+      const totalSize = files.reduce((sum, f) => sum + (f.size || 0), 0);
+      const bar = el("div", "f-batch-bar");
+      bar.appendChild(el("span", "f-batch-meta", `共 ${files.length} 个文件 · ${fmtBytes(totalSize)}`));
+      if (!IS_ANDROID && savable.length > 0 && m.state !== "sending") {
+        const saveAllBtn = el("button", "f-save-all", "全部另存为");
+        saveAllBtn.type = "button";
+        saveAllBtn.title = "一次性将这批文件保存到指定文件夹";
+        saveAllBtn.onclick = (e) => {
+          e.stopPropagation();
+          saveFilesToDir(savable, saveAllBtn);
+        };
+        bar.appendChild(saveAllBtn);
+        makeDraggable(bar, () => ({
+          paths: savable.map((f) => f.savedPath || f.saved_path),
+          icon: dragIcon(null, `${savable.length}个`, KIND_HEX["c-blue"]),
+        }));
+      }
+      bubble.appendChild(bar);
+    }
+    if (isFolderMsg(m)) {
+      for (const g of groupByFolder(files)) {
+        bubble.appendChild(g.name === null ? bubbleForFile(g.files[0], m.dir) : bubbleForFolder(g, m.dir));
+      }
+    } else {
+      for (const f of files) bubble.appendChild(bubbleForFile(f, m.dir));
+    }
   }
 
   const transfer = el("div", "m-transfer");
@@ -830,8 +909,31 @@ const TYPE_EMPTY = { image: "还没有收发过图片", file: "还没有收发�
 
 let renderedView = null;
 let messageViewport = null;
+// 刚到达的新文件消息定位锁定:图片异步解码撑高时保持新文件完整可见(超出一屏则顶对齐,让「全部另存为」始终在视野内)
+let focusedMessage = null;
+// 灵动岛小窗隐藏期间收到的新文件:展开窗口时立即定位
+let pendingReveal = null;
+// 当前视图未自动跳走时的新文件提醒胶囊(例如在「按设备」看其他设备或在「按类型」翻看历史)
+let unseenAlert = null;
+let restoringFromCompact = false;
 const newestAtTop = () => view === "type";
 const currentMessageView = () => `${view}:${view === "device" ? selectedFingerprint : view === "type" ? typeFilter : ""}`;
+
+function findScrollNode(key) {
+  if (!key) return null;
+  for (const n of $("msg-list").querySelectorAll("[data-scroll-key]")) {
+    if (n.dataset.scrollKey === key) return n;
+  }
+  return null;
+}
+
+function flashMessageNode(node) {
+  if (!node) return;
+  node.classList.remove("msg-highlight");
+  void node.offsetWidth;
+  node.classList.add("msg-highlight");
+  setTimeout(() => node.classList.remove("msg-highlight"), 1700);
+}
 
 function captureMessageViewport() {
   const stage = $("stage");
@@ -846,40 +948,204 @@ function captureMessageViewport() {
   };
 }
 
+function updateJumpButton() {
+  const btn = $("jump-latest");
+  if (!btn) return;
+  const stage = $("stage");
+  if (!stage.clientHeight) {
+    btn.classList.add("hidden");
+    return;
+  }
+  if (unseenAlert) {
+    const arrow = newestAtTop() && !unseenAlert.switchToAll ? "↑" : "↓";
+    btn.textContent = `${arrow} 收到 ${unseenAlert.alias} 的 ${unseenAlert.count} 个新文件`;
+    btn.classList.add("has-new");
+    btn.classList.remove("hidden");
+    return;
+  }
+  const gap = newestAtTop() ? stage.scrollTop : stage.scrollHeight - stage.clientHeight - stage.scrollTop;
+  if (gap > 140 && !focusedMessage) {
+    btn.textContent = newestAtTop() ? "↑ 回到顶部" : "↓ 回到最新";
+    btn.classList.remove("has-new");
+    btn.classList.remove("hidden");
+  } else {
+    btn.classList.add("hidden");
+  }
+}
+
+function alignFocusedMessage() {
+  if (!focusedMessage) return false;
+  const stage = $("stage");
+  if (!stage.clientHeight) return false;
+  if (newestAtTop()) {
+    stage.scrollTop = 0;
+    focusedMessage = null;
+    messageViewport = { ...captureMessageViewport(), follow: true };
+    updateJumpButton();
+    return true;
+  }
+  const node = findScrollNode(focusedMessage.key);
+  if (!node) {
+    focusedMessage = null;
+    return false;
+  }
+  const stageRect = stage.getBoundingClientRect();
+  const nodeRect = node.getBoundingClientRect();
+  const fitsViewport = nodeRect.height <= stage.clientHeight - 16;
+  if (fitsViewport && focusedMessage.align !== "top") {
+    const lastMsg = $("msg-list").lastElementChild;
+    if (node === lastMsg) {
+      stage.scrollTop = stage.scrollHeight;
+    } else {
+      stage.scrollTop = Math.max(0, stage.scrollTop + nodeRect.bottom - stageRect.bottom + 12);
+    }
+    messageViewport = { ...captureMessageViewport(), follow: node === lastMsg };
+  } else {
+    // 批量文件气泡超过一屏时,顶对齐该新气泡,首屏就能看到「全部另存为」和最前面的文件
+    stage.scrollTop = Math.max(0, stage.scrollTop + nodeRect.top - stageRect.top - 8);
+    focusedMessage.align = "top";
+    messageViewport = captureMessageViewport();
+  }
+  updateJumpButton();
+  return true;
+}
+
+function scrollToMessageKey(key, { highlight = false } = {}) {
+  const stage = $("stage");
+  if (!stage.clientHeight) {
+    pendingReveal = { key, highlight };
+    return;
+  }
+  if (unseenAlert && unseenAlert.key === key) unseenAlert = null;
+  if (newestAtTop()) {
+    focusedMessage = null;
+    stage.scrollTop = 0;
+    messageViewport = { ...captureMessageViewport(), follow: true };
+    if (highlight) flashMessageNode($("msg-list").firstElementChild);
+    updateJumpButton();
+    return;
+  }
+  const node = findScrollNode(key);
+  if (!node) {
+    focusedMessage = null;
+    stage.scrollTop = stage.scrollHeight;
+    messageViewport = { ...captureMessageViewport(), follow: true };
+    updateJumpButton();
+    return;
+  }
+  focusedMessage = { key, align: "auto" };
+  alignFocusedMessage();
+  if (highlight) flashMessageNode(node);
+}
+
 function restoreMessageViewport(position) {
   const stage = $("stage");
+  if (!stage.clientHeight) return;
+  if (focusedMessage && alignFocusedMessage()) return;
   if (position.follow) {
     stage.scrollTop = newestAtTop() ? 0 : stage.scrollHeight;
+    messageViewport = { ...captureMessageViewport(), follow: true };
   } else {
-    const anchor = [...$("msg-list").querySelectorAll("[data-scroll-key]")]
-      .find((n) => n.dataset.scrollKey === position.key);
+    const anchor = findScrollNode(position.key);
     stage.scrollTop = anchor
       ? stage.scrollTop + anchor.getBoundingClientRect().top - stage.getBoundingClientRect().top - position.offset
       : position.scrollTop;
+    messageViewport = captureMessageViewport();
   }
-  messageViewport = captureMessageViewport();
+  if (messageViewport.follow && unseenAlert && !unseenAlert.switchToAll) {
+    unseenAlert = null;
+  }
+  updateJumpButton();
 }
 
 $("stage").addEventListener("scroll", () => {
+  const stage = $("stage");
+  if (!stage.clientHeight || restoringFromCompact) return;
+  // 区分程序设置 scrollTop 派发的异步 scroll 事件与用户真实滚动
+  if (messageViewport && Math.abs(stage.scrollTop - messageViewport.scrollTop) <= 1) {
+    updateJumpButton();
+    return;
+  }
+  focusedMessage = null;
   messageViewport = captureMessageViewport();
+  if (messageViewport.follow && unseenAlert && !unseenAlert.switchToAll) {
+    unseenAlert = null;
+  }
+  updateJumpButton();
 });
-// 缩略图异步加载后高度仍可能变化:继续跟随最新内容,或保持正在阅读的消息位置。
+// 缩略图异步加载或窗口尺寸变化后高度仍可能变化:继续跟随最新内容、新文件定位,或保持正在阅读的消息位置。
 const messageResizeObserver = new ResizeObserver(() => {
   const stage = $("stage");
-  if (!messageViewport || !stage.clientHeight) return;
+  if (!stage.clientHeight) return;
+  if (pendingReveal) {
+    const req = pendingReveal;
+    pendingReveal = null;
+    restoringFromCompact = false;
+    scrollToMessageKey(req.key, { highlight: req.highlight });
+    return;
+  }
+  if (restoringFromCompact) {
+    restoringFromCompact = false;
+    if (focusedMessage && alignFocusedMessage()) return;
+    if (messageViewport) restoreMessageViewport(messageViewport);
+    return;
+  }
+  if (!messageViewport) return;
   // 滚动事件可能尚未派发;先尊重布局回调之前用户刚刚发生的滚动。
   if (Math.abs(stage.scrollTop - messageViewport.scrollTop) > 1) {
+    focusedMessage = null;
     messageViewport = captureMessageViewport();
+    updateJumpButton();
+  } else if (focusedMessage) {
+    alignFocusedMessage();
   } else {
     restoreMessageViewport(messageViewport);
   }
 });
 messageResizeObserver.observe($("msg-list"));
+messageResizeObserver.observe($("stage"));
 
-function renderMessages() {
+$("jump-latest").onclick = () => {
+  if (unseenAlert) {
+    const alert = unseenAlert;
+    unseenAlert = null;
+    if (alert.switchToAll && view !== "all") {
+      setView("all");
+      scrollToMessageKey(alert.key, { highlight: true });
+    } else {
+      scrollToMessageKey(alert.key, { highlight: true });
+    }
+    return;
+  }
+  focusedMessage = null;
+  const stage = $("stage");
+  stage.scrollTop = newestAtTop() ? 0 : stage.scrollHeight;
+  messageViewport = { ...captureMessageViewport(), follow: true };
+  updateJumpButton();
+};
+
+function renderMessages(options = {}) {
   scheduleSave();
+  const { revealKey = null, highlight = false, forceFollow = false } = options;
+  const stage = $("stage");
   const viewKey = currentMessageView();
-  const position = renderedView === viewKey ? captureMessageViewport() : { follow: true };
+  const sameView = renderedView === viewKey;
+  if (!sameView) {
+    focusedMessage = null;
+    if (unseenAlert && !unseenAlert.switchToAll) unseenAlert = null;
+  }
+  let position;
+  if (forceFollow || !sameView) {
+    position = { follow: true };
+  } else if (!stage.clientHeight) {
+    position = messageViewport || { follow: true };
+  } else if (messageViewport && Math.abs(stage.scrollTop - messageViewport.scrollTop) <= 1) {
+    // 用户未手动滚动时沿用已记录的 follow/锚点,防止缩略图刚撑高但 ResizeObserver 未执行时误判脱离底部
+    position = messageViewport;
+  } else {
+    focusedMessage = null;
+    position = captureMessageViewport();
+  }
   const ul = $("msg-list");
   const nodes = [];
   const output = { appendChild: (node) => nodes.push(node) };
@@ -946,7 +1212,11 @@ function renderMessages() {
       : "输入文字或链接按 Enter 发送;点左下角文件夹图标发文件/文件夹,也可以直接把文件拖进窗口或 ⌘V 粘贴";
   }
   renderedView = viewKey;
-  restoreMessageViewport(position);
+  if (revealKey) {
+    scrollToMessageKey(revealKey, { highlight });
+  } else {
+    restoreMessageViewport(position);
+  }
 }
 
 function hasMessages() {
@@ -1003,11 +1273,21 @@ async function loadHistory() {
   historyLoaded = true;
 }
 
-function pushMsg(fp, msg) {
+function nextTs(preferred = Date.now()) {
+  let maxTs = 0;
+  for (const msgs of history.values()) {
+    for (const m of msgs) {
+      if (m.ts > maxTs) maxTs = m.ts;
+    }
+  }
+  return Math.max(preferred, maxTs ? maxTs + 1 : 0);
+}
+
+function pushMsg(fp, msg, renderOptions = {}) {
   if (!history.has(fp)) history.set(fp, []);
   history.get(fp).push(msg);
   renderSubDevice();
-  renderMessages();
+  renderMessages(renderOptions);
 }
 
 // ---------- 发送 ----------
@@ -1275,6 +1555,9 @@ $("btn-open-dir").onclick = () => invoke("open_received_dir").catch((e) => logLi
 // ---------- 灵动岛 ----------
 
 async function enterCompact() {
+  if ($("stage").clientHeight > 0) {
+    messageViewport = captureMessageViewport();
+  }
   const win = getCurrentWindow();
   await win.setDecorations(false);
   await win.setAlwaysOnTop(true);
@@ -1299,6 +1582,7 @@ async function enterCompact() {
 
 async function exitCompact() {
   const win = getCurrentWindow();
+  restoringFromCompact = true;
   document.body.classList.remove("compact");
   $("island").classList.add("hidden");
   await win.setAlwaysOnTop(false);
@@ -1307,6 +1591,21 @@ async function exitCompact() {
   await win.setResizable(true);
   await win.setDecorations(true);
   await win.center();
+  requestAnimationFrame(() => {
+    if ($("stage").clientHeight > 0 && (pendingReveal || restoringFromCompact)) {
+      if (pendingReveal) {
+        const req = pendingReveal;
+        pendingReveal = null;
+        restoringFromCompact = false;
+        scrollToMessageKey(req.key, { highlight: req.highlight });
+      } else {
+        restoringFromCompact = false;
+        if (!(focusedMessage && alignFocusedMessage()) && messageViewport) {
+          restoreMessageViewport(messageViewport);
+        }
+      }
+    }
+  });
 }
 
 $("btn-compact").onclick = enterCompact;
@@ -1316,9 +1615,21 @@ $("island").ondblclick = exitCompact;
 // ---------- 接收弹窗 ----------
 
 function answer(accept, pair) {
+  const req = pendingRequest;
   $("receive-dialog").close();
   invoke("answer_receive", { accept, pair }).catch(() => {});
   pendingRequest = null;
+  if (accept && req && (view === "all" || (view === "device" && selectedFingerprint === req.fingerprint))) {
+    focusedMessage = null;
+    const stage = $("stage");
+    if (stage.clientHeight > 0) {
+      stage.scrollTop = stage.scrollHeight;
+      messageViewport = { ...captureMessageViewport(), follow: true };
+      updateJumpButton();
+    } else if (messageViewport) {
+      messageViewport.follow = true;
+    }
+  }
 }
 $("req-accept").onclick = () => answer(true, false);
 $("req-pair").onclick = () => answer(true, true);
@@ -1477,7 +1788,7 @@ listen("receive-progress", (e) => {
   } else {
     pushMsg(p.fingerprint, {
       _key: key, dir: "in", kind: "files", alias: p.alias,
-      files: [], ts: Date.now(), ...patch,
+      files: [], ts: nextTs(), ...patch,
     });
   }
   islandText = `⬇ ${p.alias} ${Math.round(ratio * 100)}%`;
@@ -1500,13 +1811,40 @@ listen("receive-done", (e) => {
     statusText: p.reason === "finished" ? "" : `已取消(失败 ${p.failedFiles} 个)`,
     cancellable: false,
   };
-  if (existing) {
-    Object.assign(existing, patch);
-    renderMessages();
+  let targetMsg = existing;
+  if (targetMsg) {
+    Object.assign(targetMsg, patch);
   } else {
-    pushMsg(p.fingerprint, {
-      _key: key, dir: "in", kind: "files", alias: p.alias, ts: Date.now(), ...patch,
-    });
+    targetMsg = {
+      _key: key, dir: "in", kind: "files", alias: p.alias, ts: nextTs(), ...patch,
+    };
+  }
+  const scrollKey = messageKey(targetMsg);
+  const isFinishedFiles = p.reason === "finished" && files.length > 0;
+  const inCurrentChat = view === "all" || (view === "device" && selectedFingerprint === p.fingerprint);
+  const inCurrentType = view === "type" && (
+    typeFilter === "date"
+    || (typeFilter === "image" && files.some(isImage))
+    || (typeFilter === "file" && files.some((f) => !isImage(f)))
+  );
+  let renderOptions = {};
+  if (isFinishedFiles) {
+    if (inCurrentChat) {
+      // 收到新文件时直接定位到新文件气泡并高亮,无需用户手动往下翻找
+      renderOptions = { revealKey: scrollKey, highlight: true };
+    } else if (inCurrentType) {
+      const atTop = !messageViewport || messageViewport.follow;
+      if (!atTop) {
+        unseenAlert = { fp: p.fingerprint, alias: p.alias, count: files.length, key: scrollKey, switchToAll: false };
+      }
+    } else {
+      unseenAlert = { fp: p.fingerprint, alias: p.alias, count: files.length, key: scrollKey, switchToAll: true };
+    }
+  }
+  if (existing) {
+    renderMessages(renderOptions);
+  } else {
+    pushMsg(p.fingerprint, targetMsg, renderOptions);
   }
   if (p.reason === "finished") toast(`已收到 ${p.receivedFiles} 个文件`);
   islandText = `⬇ ${p.alias} 完成`;
@@ -1536,6 +1874,7 @@ listen("send-progress", (e) => {
   };
   if (p.batch) patch.batch = p.batch;
   if (files.length) patch.files = files;
+  const inCurrentChat = view === "all" || (view === "device" && selectedFingerprint === p.fingerprint);
   if (existing) {
     Object.assign(existing, patch);
     renderMessages();
@@ -1547,16 +1886,18 @@ listen("send-progress", (e) => {
       Object.assign(dup, patch);
       renderMessages();
     } else {
-      pushMsg(p.fingerprint, {
+      const msg = {
         _key: key, dir: "out", kind: "text", alias: p.alias,
-        text: p.textPreview || "", ts: Date.now(), ...patch,
-      });
+        text: p.textPreview || "", ts: nextTs(), ...patch,
+      };
+      pushMsg(p.fingerprint, msg, inCurrentChat ? { revealKey: messageKey(msg) } : {});
     }
   } else {
-    pushMsg(p.fingerprint, {
+    const msg = {
       _key: key, dir: "out", kind: "files", alias: p.alias,
-      files, ts: Date.now(), ...patch,
-    });
+      files, ts: nextTs(), ...patch,
+    };
+    pushMsg(p.fingerprint, msg, inCurrentChat ? { revealKey: messageKey(msg) } : {});
   }
   islandText = `⬆ ${p.alias} ${p.state === "sending" ? Math.round(ratio * 100) + "%" : zh}`;
   $("island-status").textContent = islandText;
@@ -1564,15 +1905,17 @@ listen("send-progress", (e) => {
 
 listen("message-received", (e) => {
   const p = e.payload;
-  pushMsg(p.fingerprint, {
+  const msg = {
     dir: p.direction === "out" ? "out" : "in",
     kind: "text",
     alias: p.alias,
     text: p.text,
-    ts: p.tsMs || Date.now(),
+    ts: nextTs(p.tsMs || Date.now()),
     state: "done",
     statusText: "",
-  });
+  };
+  const inCurrentChat = view === "all" || (view === "device" && selectedFingerprint === p.fingerprint);
+  pushMsg(p.fingerprint, msg, msg.dir === "out" && inCurrentChat ? { revealKey: messageKey(msg) } : {});
 });
 
 // ---------- 初始化 ----------

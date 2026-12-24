@@ -1901,6 +1901,124 @@ pub async fn open_received_dir(state: State<'_, Arc<AppState>>) -> Result<(), St
     open::that_detached(&dest).map_err(|e| e.to_string())
 }
 
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CopyFileItem {
+    pub src: String,
+    pub rel_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchCopyResult {
+    pub copied: usize,
+    pub skipped: usize,
+    pub failed: Vec<String>,
+    pub dest_dir: String,
+}
+
+fn sanitize_rel_path(rel: &str) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for raw in rel.split(['/', '\\']) {
+        let part = raw.trim();
+        if part.is_empty() || part == "." || part == ".." {
+            continue;
+        }
+        let cleaned = part.replace(':', "_");
+        if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+            continue;
+        }
+        out.push(cleaned);
+    }
+    if out.as_os_str().is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn copy_files_to_dir_sync(
+    items: Vec<CopyFileItem>,
+    dest_dir: &Path,
+) -> Result<BatchCopyResult, String> {
+    if items.is_empty() {
+        return Err("没有可保存的文件".to_string());
+    }
+    if dest_dir.as_os_str().is_empty() {
+        return Err("未选择目标目录".to_string());
+    }
+    std::fs::create_dir_all(dest_dir).map_err(|e| format!("无法创建目标目录: {e}"))?;
+
+    let mut copied = 0usize;
+    let mut skipped = 0usize;
+    let mut failed = Vec::new();
+
+    for item in items {
+        let src_path = PathBuf::from(&item.src);
+        let fallback_name = src_path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| item.src.clone());
+        let display_name = item
+            .rel_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&fallback_name)
+            .to_string();
+
+        if !src_path.is_file() {
+            failed.push(format!("{display_name}: 源文件不存在"));
+            continue;
+        }
+
+        let rel_path = item
+            .rel_name
+            .as_deref()
+            .and_then(sanitize_rel_path)
+            .or_else(|| sanitize_rel_path(&fallback_name))
+            .unwrap_or_else(|| PathBuf::from("file"));
+
+        let target_dir = match rel_path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => dest_dir.join(p),
+            _ => dest_dir.to_path_buf(),
+        };
+        let file_name = rel_path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "file".to_string());
+
+        let raw_target = target_dir.join(&file_name);
+        if let (Ok(src_canon), Ok(dst_canon)) = (
+            std::fs::canonicalize(&src_path),
+            std::fs::canonicalize(&raw_target),
+        ) {
+            if src_canon == dst_canon {
+                skipped += 1;
+                continue;
+            }
+        }
+
+        if let Err(e) = std::fs::create_dir_all(&target_dir) {
+            failed.push(format!("{display_name}: 创建目录失败 ({e})"));
+            continue;
+        }
+
+        let dst_path = unique_path(&target_dir, &file_name);
+        match std::fs::copy(&src_path, &dst_path) {
+            Ok(_) => copied += 1,
+            Err(e) => failed.push(format!("{display_name}: 复制失败 ({e})")),
+        }
+    }
+
+    Ok(BatchCopyResult {
+        copied,
+        skipped,
+        failed,
+        dest_dir: dest_dir.display().to_string(),
+    })
+}
+
 /// Copy a local file to a user-chosen location (另存为). The destination is
 /// picked by the UI via the dialog plugin; this command only copies.
 #[tauri::command]
@@ -1923,6 +2041,21 @@ pub async fn copy_file_to(src: String, dst: String) -> Result<(), String> {
         .map_err(|e| e.to_string())?
         .map_err(|e| format!("复制失败: {e}"))?;
     Ok(())
+}
+
+/// Batch copy multiple local files to a user-chosen directory (全部另存为).
+/// Preserves relative folder hierarchy when `rel_name` contains subdirectories,
+/// avoids overwriting existing files via `unique_path`, and skips copying a file
+/// onto itself.
+#[tauri::command]
+pub async fn copy_files_to_dir(
+    items: Vec<CopyFileItem>,
+    dest_dir: String,
+) -> Result<BatchCopyResult, String> {
+    let dest = PathBuf::from(dest_dir);
+    tokio::task::spawn_blocking(move || copy_files_to_dir_sync(items, &dest))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// Open a received file with the system default app.
